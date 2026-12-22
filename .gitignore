@@ -8,3 +8,4 @@ build/
 .cxx/
 *.apk
 *.aab
+/build_artifact/

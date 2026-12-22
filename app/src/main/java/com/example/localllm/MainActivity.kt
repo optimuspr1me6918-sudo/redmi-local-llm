@@ -8,6 +8,7 @@ import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -21,8 +22,11 @@ class MainActivity : Activity() {
     private lateinit var modelPathInput: EditText
     private lateinit var promptInput: EditText
     private lateinit var runButton: Button
+    private lateinit var stopButton: Button
+    private lateinit var chatMlCheck: CheckBox
     private lateinit var importButton: Button
     private lateinit var outputView: TextView
+    private lateinit var statsView: TextView
     private lateinit var copyProgress: ProgressBar
     private lateinit var copyStatus: TextView
 
@@ -89,11 +93,30 @@ class MainActivity : Activity() {
         root.addView(promptInput, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        chatMlCheck = CheckBox(this).apply {
+            text = "ChatML (Qwen2.5)"
+            isChecked = true
+        }
+        root.addView(chatMlCheck)
+
         runButton = Button(this).apply {
             text = "Запустить"
             setOnClickListener { runGeneration() }
         }
         root.addView(runButton)
+
+        stopButton = Button(this).apply {
+            text = "Стоп"
+            isEnabled = false
+            setOnClickListener { requestStop() }
+        }
+        root.addView(stopButton)
+
+        statsView = TextView(this).apply {
+            text = ""
+            textSize = 13f
+        }
+        root.addView(statsView)
 
         outputView = TextView(this).apply {
             text = "Ответ появится здесь."
@@ -259,7 +282,10 @@ class MainActivity : Activity() {
             return
         }
 
+        val useChatML = chatMlCheck.isChecked
         runButton.isEnabled = false
+        stopButton.isEnabled = true
+        statsView.text = ""
         outputView.text = "Загрузка модели…"
 
         Thread {
@@ -276,21 +302,35 @@ class MainActivity : Activity() {
                         runOnUiThread {
                             outputView.text = result
                             runButton.isEnabled = true
+                            stopButton.isEnabled = false
                         }
                         return@Thread
                     }
                     loadedPath = path
                 }
                 runOnUiThread { outputView.text = "Генерация…" }
-                result = LlamaBridge.generate(prompt, 128)
+                result = LlamaBridge.generate(prompt, 128, useChatML)
             } catch (t: Throwable) {
                 result = "ERROR: ${t.javaClass.simpleName}: ${t.message}"
             }
+            val stats = try {
+                LlamaBridge.lastStats()
+            } catch (_: Throwable) {
+                ""
+            }
             runOnUiThread {
                 outputView.text = result
+                statsView.text = stats
                 runButton.isEnabled = true
+                stopButton.isEnabled = false
             }
         }.start()
+    }
+
+    private fun requestStop() {
+        stopButton.isEnabled = false
+        Toast.makeText(this, "Останавливаю генерацию…", Toast.LENGTH_SHORT).show()
+        Thread { LlamaBridge.requestStop() }.start()
     }
 
     override fun onDestroy() {

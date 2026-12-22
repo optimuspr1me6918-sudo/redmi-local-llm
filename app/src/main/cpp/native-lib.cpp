@@ -4,7 +4,10 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,6 +22,21 @@ std::mutex g_mutex;
 llama_model *   g_model = nullptr;
 llama_context * g_ctx   = nullptr;
 bool            g_backend_initialized = false;
+
+// Stop request from the UI thread. Does not take g_mutex.
+std::atomic<bool> g_stop_requested{false};
+
+// Stats of the last generation, protected by its own mutex.
+std::mutex  g_stats_mutex;
+std::string g_last_stats = "нет данных";
+
+// Qwen2.5 special token ids.
+constexpr llama_token QWEN_EOS_IM_END     = 151645; // <|im_end|>
+constexpr llama_token QWEN_EOS_END_OF_TEXT = 151643; // <|endoftext|>
+
+const char * CHATML_IM_START   = "<|im_start|>";
+const char * CHATML_IM_END     = "<|im_end|>";
+const char * CHATML_END_OF_TEXT = "<|endoftext|>";
 
 void release_locked() {
     if (g_ctx) {
@@ -54,6 +72,35 @@ void batch_set_tokens(llama_batch_ext * batch, const llama_token * tokens, int32
         llama_batch_ext_set_pos(batch, idx, &pos);
     }
     llama_batch_ext_set_output_logits(batch, n_tokens - 1, true);
+}
+
+// Wrap a user prompt into the Qwen2.5 ChatML template.
+// A prompt that already contains <|im_start|> is left unchanged.
+std::string apply_chatml(const std::string & user_prompt) {
+    if (user_prompt.find(CHATML_IM_START) != std::string::npos) {
+        return user_prompt;
+    }
+    std::string out;
+    out.reserve(user_prompt.size() + 128);
+    out += CHATML_IM_START "system\nYou are a helpful assistant." CHATML_IM_END "\n";
+    out += CHATML_IM_START "user\n";
+    out += user_prompt;
+    out += CHATML_IM_END "\n";
+    out += CHATML_IM_START "assistant\n";
+    return out;
+}
+
+// Cut a trailing special marker from the answer.
+void strip_tail(std::string & text, const char * marker) {
+    const size_t pos = text.find(marker);
+    if (pos != std::string::npos) {
+        text.erase(pos);
+    }
+}
+
+void set_stats(const std::string & s) {
+    std::lock_guard<std::mutex> lock(g_stats_mutex);
+    g_last_stats = s;
 }
 
 } // namespace
@@ -126,7 +173,8 @@ Java_com_example_localllm_LlamaBridge_nativeGenerate(
         JNIEnv * env,
         jobject /* this */,
         jstring prompt,
-        jint maxTokens) {
+        jint maxTokens,
+        jboolean useChatML) {
     std::lock_guard<std::mutex> lock(g_mutex);
 
     auto error_string = [env](const std::string & msg) -> jstring {
@@ -137,10 +185,12 @@ Java_com_example_localllm_LlamaBridge_nativeGenerate(
         return error_string("ERROR: model is not loaded");
     }
 
-    const std::string prompt_str = jstring_to_std(env, prompt);
-    if (prompt_str.empty()) {
+    const std::string raw_prompt = jstring_to_std(env, prompt);
+    if (raw_prompt.empty()) {
         return error_string("ERROR: empty prompt");
     }
+
+    const std::string prompt_str = useChatML ? apply_chatml(raw_prompt) : raw_prompt;
 
     const llama_vocab * vocab = llama_model_get_vocab(g_model);
     if (vocab == nullptr) {
@@ -169,15 +219,20 @@ Java_com_example_localllm_LlamaBridge_nativeGenerate(
         tokens.erase(tokens.begin(), tokens.end() - static_cast<std::ptrdiff_t>(max_prompt_tokens));
     }
 
-    // Start every generation from a clean KV cache.
+    // Start every generation from a clean KV cache and a cleared stop flag.
     llama_memory_clear(llama_get_memory(g_ctx), true);
+    g_stop_requested.store(false);
 
+    // Sampling parameters from Qwen2.5 generation_config.json:
+    // temperature 0.7, top_p 0.8, top_k 20, repetition penalty 1.1.
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(40));
-    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.95f, 1));
-    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.8f));
+    llama_sampler_chain_add(smpl, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(vocab), 64, 1.1f, 0.0f, 0.0f));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_k(20));
+    llama_sampler_chain_add(smpl, llama_sampler_init_top_p(0.8f, 1));
+    llama_sampler_chain_add(smpl, llama_sampler_init_temp(0.7f));
     llama_sampler_chain_add(smpl, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
 
     llama_batch_ext * batch = llama_batch_ext_init(g_ctx);
@@ -187,6 +242,8 @@ Java_com_example_localllm_LlamaBridge_nativeGenerate(
     }
 
     std::string output;
+
+    const auto t_start = std::chrono::steady_clock::now();
 
     // Evaluate the prompt.
     batch_set_tokens(batch, tokens.data(), static_cast<int32_t>(tokens.size()), 0);
@@ -198,10 +255,16 @@ Java_com_example_localllm_LlamaBridge_nativeGenerate(
 
     int32_t n_pos = static_cast<int32_t>(tokens.size());
     int32_t n_generated = 0;
+    bool stopped_by_user = false;
 
     while (n_generated < n_predict && n_pos < static_cast<int32_t>(n_ctx)) {
+        if (g_stop_requested.load()) {
+            stopped_by_user = true;
+            break;
+        }
+
         const llama_token id = llama_sampler_sample(smpl, g_ctx, -1);
-        if (llama_vocab_is_eog(vocab, id)) {
+        if (id == QWEN_EOS_IM_END || id == QWEN_EOS_END_OF_TEXT || llama_vocab_is_eog(vocab, id)) {
             break;
         }
 
@@ -217,20 +280,59 @@ Java_com_example_localllm_LlamaBridge_nativeGenerate(
             output.append(buf, static_cast<size_t>(n_piece));
         }
 
+        ++n_generated;
+
+        // Cut the answer as soon as an end marker appears as text.
+        if (output.find(CHATML_IM_END) != std::string::npos) {
+            strip_tail(output, CHATML_IM_END);
+            break;
+        }
+        if (output.find(CHATML_END_OF_TEXT) != std::string::npos) {
+            strip_tail(output, CHATML_END_OF_TEXT);
+            break;
+        }
+
         batch_set_tokens(batch, &id, 1, n_pos);
         if (llama_process(g_ctx, LLAMA_PROCESS_TYPE_DECODE, batch) != 0) {
             LOGE("generate: decode failed at position %d", n_pos);
             break;
         }
         ++n_pos;
-        ++n_generated;
     }
+
+    strip_tail(output, CHATML_IM_END);
+    strip_tail(output, CHATML_END_OF_TEXT);
 
     llama_batch_ext_free(batch);
     llama_sampler_free(smpl);
 
-    LOGI("generate: %d tokens produced", n_generated);
+    const auto t_end = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(t_end - t_start).count();
+    const double tps = seconds > 0.0 ? static_cast<double>(n_generated) / seconds : 0.0;
+
+    char stats[128];
+    std::snprintf(stats, sizeof(stats), "%d ток. за %.2f с, %.1f ток/с", n_generated, seconds, tps);
+    set_stats(stats);
+
+    LOGI("generate: %d tokens in %.2f s (%.1f tok/s), stopped_by_user=%d, chatml=%d",
+         n_generated, seconds, tps, stopped_by_user ? 1 : 0, useChatML ? 1 : 0);
     return env->NewStringUTF(output.c_str());
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_example_localllm_LlamaBridge_nativeLastStats(
+        JNIEnv * env,
+        jobject /* this */) {
+    std::lock_guard<std::mutex> lock(g_stats_mutex);
+    return env->NewStringUTF(g_last_stats.c_str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_localllm_LlamaBridge_nativeRequestStop(
+        JNIEnv * /* env */,
+        jobject /* this */) {
+    g_stop_requested.store(true);
+    LOGI("requestStop: stop flag set");
 }
 
 extern "C" JNIEXPORT void JNICALL
