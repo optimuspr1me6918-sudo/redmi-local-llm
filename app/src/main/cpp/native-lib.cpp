@@ -82,11 +82,17 @@ std::string apply_chatml(const std::string & user_prompt) {
     }
     std::string out;
     out.reserve(user_prompt.size() + 128);
-    out += CHATML_IM_START "system\nYou are a helpful assistant." CHATML_IM_END "\n";
-    out += CHATML_IM_START "user\n";
+    out += CHATML_IM_START;
+    out += "system\nYou are a helpful assistant.";
+    out += CHATML_IM_END;
+    out += "\n";
+    out += CHATML_IM_START;
+    out += "user\n";
     out += user_prompt;
-    out += CHATML_IM_END "\n";
-    out += CHATML_IM_START "assistant\n";
+    out += CHATML_IM_END;
+    out += "\n";
+    out += CHATML_IM_START;
+    out += "assistant\n";
     return out;
 }
 
