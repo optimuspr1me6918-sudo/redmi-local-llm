@@ -19,6 +19,8 @@ set(GGML_OPENMP    OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE    OFF CACHE BOOL "" FORCE)
 set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
 set(GGML_CPU       ON  CACHE BOOL "" FORCE)
+# llamafile sgemm uses ARMv8 FP16 intrinsics and does not compile for armeabi-v7a
+set(GGML_LLAMAFILE OFF CACHE BOOL "" FORCE)
 
 # Do not build llama.cpp tools, tests, examples or server
 set(LLAMA_BUILD_COMMON   OFF CACHE BOOL "" FORCE)
